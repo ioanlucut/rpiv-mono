@@ -10,8 +10,8 @@
  * no back-edge into `btw.ts`. `btw.ts` re-exports all three symbols so the
  * package surface (and the `*.test.ts` imports from `./btw.js`) is unchanged.
  *
- * The phantom type-only cycle `btw.ts ↔ btw-budget.ts` (`btw-budget.ts:22`
- * `import type { BtwTurn } from "./btw.ts"`) is intentionally left in place —
+ * The phantom type-only cycle `btw.ts ↔ btw-budget.ts`
+ * (`import type { BtwTurn } from "./btw.ts"` in `btw-budget.ts`) is intentionally left in place —
  * it is runtime-inert (erased) and repointing it is owned by no phase in this
  * plan (see plan risk r6).
  */
@@ -19,11 +19,18 @@
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 
 // Real messages — no fabrication. userMessage is built at call time; assistantMessage
-// is the unmodified completeSimple response. Stable object references across calls →
-// byte-identical prompt prefix on subsequent /btw invocations (cache parity).
+// is the streamSimple response with only its text blocks kept (pushSessionTurn drops
+// thinking). Stable object references across calls keep the prompt prefix
+// byte-identical on later /btw invocations (cache parity).
 export interface BtwTurn {
 	userMessage: UserMessage;
 	assistantMessage: AssistantMessage;
+}
+
+// Side-call usage summed over every attempt (overflow retry included); shown, never stored.
+export interface BtwUsage {
+	tokens: number;
+	cost: number;
 }
 
 // Extract text from a UserMessage's content.

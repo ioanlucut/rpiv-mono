@@ -9,7 +9,17 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { AssistantMessage, Message, StopReason, UserMessage } from "@earendil-works/pi-ai";
+import {
+	type Api,
+	type AssistantMessage,
+	isContextOverflow,
+	type Message,
+	type Model,
+	type RetryPolicy,
+	retryAssistantCall,
+	type StopReason,
+	type UserMessage,
+} from "@earendil-works/pi-ai";
 import {
 	buildContextEntries,
 	buildSessionContext,
@@ -18,11 +28,19 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 	type SessionEntry,
+	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { type CappedHistory, capHistory, type FitBranchResult, fitBranch } from "./btw-budget.ts";
-import { assistantMessageText, type BtwTurn, userMessageText } from "./btw-messages.ts";
+import {
+	BTW_HISTORY_TOKEN_BUDGET,
+	type CappedHistory,
+	capHistory,
+	estimateRequestTokens,
+	type FitBranchResult,
+	fitBranch,
+	requestTokenLimit,
+} from "./btw-budget.ts";
+import { assistantMessageText, type BtwTurn, type BtwUsage, userMessageText } from "./btw-messages.ts";
 import { showBtwOverlay } from "./btw-ui.ts";
-import { getRuntimeCompleteSimple, loadCompleteSimple, loadIsContextOverflow } from "./pi-compat.ts";
 
 // ---------------------------------------------------------------------------
 // Constants — flat named consts, grouped by concern (advisor pattern, b9428e9)
@@ -35,8 +53,8 @@ export const BTW_COMMAND_NAME = "btw";
 // Lost on Pi process exit (intentional — no disk persistence).
 export const BTW_STATE_KEY = Symbol.for("rpiv-btw");
 
-// Cross-session pattern hint: how many recent question-strings to inject
-export const CROSS_SESSION_HINT_LIMIT = 10;
+// Retention: how many session histories stay in process memory (least recently asked dropped first)
+export const BTW_MAX_SESSION_HISTORIES = 16;
 
 // Messages (static)
 const MSG_REQUIRES_INTERACTIVE = "/btw requires interactive mode";
@@ -45,12 +63,17 @@ const MSG_NO_MODEL = "/btw requires an active model";
 
 // Errors (static)
 const ERR_EMPTY_RESPONSE = "/btw returned no text content.";
+const ERR_TOOL_USE = "/btw model tried to call a tool; side questions have no tools. Ask again.";
 
 // Errors (parameterized)
-const errMisconfigured = (label: string, err: string) => `/btw model (${label}) is misconfigured: ${err}`;
-const errNoApiKey = (label: string) => `/btw model (${label}) has no API key available.`;
-const errCallFailed = (err: string | undefined) => `/btw call failed: ${err ?? "unknown error"}`;
+const errCallFailed = (label: string, err: string | undefined) =>
+	`/btw call to ${label} failed: ${err ?? "unknown error"}`;
+const errTooLarge = (label: string, tokens: number, limit: number) =>
+	`/btw request (~${tokens} tokens) is too large for ${label} (${limit} tokens); nothing was sent. Compact the conversation or switch to a larger-context model.`;
+const errUnexpectedStop = (reason: StopReason) => `/btw call ended with unexpected stop reason "${reason}".`;
 const errCallThrew = (msg: string) => `/btw call threw: ${msg}`;
+const errOverflow = (label: string) =>
+	`/btw request overflowed the context window of ${label} even after trimming. Compact the conversation or switch to a larger-context model.`;
 
 // Budget (context-budgeting) constants — defined in btw-budget.ts (the leaf budget
 // module; keeps the module cycle type-only at runtime), re-exported here so the
@@ -60,9 +83,8 @@ export { BTW_CONTEXT_RESERVE, BTW_HISTORY_TOKEN_BUDGET, BTW_NO_ANCHOR_SAFETY_FAC
 // (packages/rpiv-btw/btw-messages.ts); re-exported here so the package surface is
 // unchanged (packages/rpiv-btw/btw.test.ts / btw-ui.test.ts / btw-budget.test.ts still
 // import them from "./btw.ts"). Import-then-re-export (not `export … from`) because
-// btw.ts consumes all three internally (userMessageText at :166,
-// assistantMessageText at :341, BtwTurn in BtwState/getSessionHistory/pushSessionTurn).
-export { assistantMessageText, type BtwTurn, userMessageText };
+// btw.ts consumes assistantMessageText, BtwTurn, and BtwUsage internally.
+export { assistantMessageText, type BtwTurn, type BtwUsage, userMessageText };
 
 // ---------------------------------------------------------------------------
 // Types
@@ -70,7 +92,6 @@ export { assistantMessageText, type BtwTurn, userMessageText };
 
 interface BtwState {
 	histories: Map<string, BtwTurn[]>;
-	snapshots: Map<string, { messages: Message[]; entries: SessionEntry[] }>;
 }
 
 /**
@@ -105,7 +126,7 @@ function stripToolDeclarations(messages: Message[]): Message[] {
 
 /** The /btw snapshot: the main agent's context messages, plus its context entries
  *  (compaction summary + kept + newer, via Pi's `buildContextEntries`) for the
- *  anchor/cut primitives. */
+ *  usage anchor. */
 export function readContextSnapshot(sessionManager: ExtensionContext["sessionManager"]): {
 	messages: Message[];
 	entries: SessionEntry[];
@@ -135,7 +156,6 @@ function getState(): BtwState {
 	if (!state) {
 		state = {
 			histories: new Map(),
-			snapshots: new Map(),
 		};
 		g[BTW_STATE_KEY] = state;
 	}
@@ -147,52 +167,35 @@ function getSessionFile(ctx: ExtensionContext): string {
 }
 
 function getSessionHistory(ctx: ExtensionContext): BtwTurn[] {
-	const key = getSessionFile(ctx);
-	const state = getState();
-	let turns = state.histories.get(key);
-	if (!turns) {
-		turns = [];
-		state.histories.set(key, turns);
-	}
-	return turns;
+	return getState().histories.get(getSessionFile(ctx)) ?? [];
 }
 
+// Stores only the answer text (no thinking), keeps the history-budget suffix, and
+// re-inserts the session as newest so the oldest session history is evicted first.
 function pushSessionTurn(ctx: ExtensionContext, turn: BtwTurn): void {
-	getSessionHistory(ctx).push(turn);
+	const key = getSessionFile(ctx);
+	const { histories } = getState();
+	const assistantMessage = {
+		...turn.assistantMessage,
+		content: turn.assistantMessage.content.filter((c) => c.type === "text"),
+	};
+	const capped = capHistory([...(histories.get(key) ?? []), { ...turn, assistantMessage }]);
+	// capHistory always admits the newest turn; one that alone exceeds the budget is not kept.
+	const turns = capped.estimate > BTW_HISTORY_TOKEN_BUDGET ? [] : capped.admitted;
+	histories.delete(key);
+	histories.set(key, turns);
+	for (const oldest of histories.keys()) {
+		if (histories.size <= BTW_MAX_SESSION_HISTORIES) break;
+		histories.delete(oldest);
+	}
 }
 
 export function clearSessionHistory(ctx: ExtensionContext): void {
-	getState().histories.set(getSessionFile(ctx), []);
-}
-
-function getSnapshot(ctx: ExtensionContext): { messages: Message[]; entries: SessionEntry[] } | undefined {
-	return getState().snapshots.get(getSessionFile(ctx));
-}
-
-function setSnapshot(ctx: ExtensionContext, snapshot: { messages: Message[]; entries: SessionEntry[] }): void {
-	getState().snapshots.set(getSessionFile(ctx), snapshot);
-}
-
-export function invalidateSnapshot(ctx: ExtensionContext): void {
-	getState().snapshots.delete(getSessionFile(ctx));
-}
-
-// Cross-session pattern hint — last N question-strings across ALL sessions.
-function getCrossSessionHint(): string {
-	const allTurns: { q: string; ts: number }[] = [];
-	for (const turns of getState().histories.values()) {
-		for (const t of turns) {
-			allTurns.push({ q: userMessageText(t.userMessage), ts: t.userMessage.timestamp });
-		}
-	}
-	if (allTurns.length === 0) return "";
-	const recent = allTurns.sort((a, b) => a.ts - b.ts).slice(-CROSS_SESSION_HINT_LIMIT);
-	const lines = recent.map((t, i) => `${i + 1}. ${t.q.replace(/\s+/g, " ").slice(0, 200)}`);
-	return `\n\n## Recent /btw questions across sessions (oldest first)\n\n${lines.join("\n")}`;
+	getState().histories.delete(getSessionFile(ctx));
 }
 
 // ---------------------------------------------------------------------------
-// Executor — auth, message threading, completeSimple, four StopReason branches
+// Executor — budget check, message threading, streamSimple, every StopReason handled
 // Modeled after rpiv-advisor/advisor.ts:225-336
 // ---------------------------------------------------------------------------
 
@@ -202,18 +205,14 @@ export type BtwExecResult =
 			answer: string;
 			userMessage: UserMessage;
 			assistantMessage: AssistantMessage;
-			stopReason: StopReason;
+			stopReason: "stop" | "length"; // "length" = incomplete answer, never stored
 			trimmed?: boolean;
+			usage: BtwUsage;
 	  }
-	| { kind: "error"; error: string; stopReason?: StopReason }
+	| { kind: "error"; error: string; stopReason?: StopReason; usage?: BtwUsage }
 	| { kind: "aborted"; stopReason: StopReason };
 
-function readSnapshot(ctx: ExtensionContext): { messages: Message[]; entries: SessionEntry[] } {
-	const cached = getSnapshot(ctx);
-	if (cached) return cached;
-	// Cold start (no message_end fired yet) — fall back to a single live read.
-	return readContextSnapshot(ctx.sessionManager);
-}
+const ABORTED: BtwExecResult = { kind: "aborted", stopReason: "aborted" };
 
 export interface BtwBuiltContext {
 	messages: Message[];
@@ -222,18 +221,32 @@ export interface BtwBuiltContext {
 	branchWasTrimmed: boolean;
 	stubbed: boolean;
 	keepBudget: number; // halved by the overflow-retry caller to tighten the branch budget
+	estimate: number; // tokens of the complete request (system prompt, sections, branch, history, question)
 }
 
 export function buildBtwMessages(
 	ctx: ExtensionContext,
+	model: Model<Api>,
 	userMessage: UserMessage,
 	keepBudget?: number,
 ): BtwBuiltContext {
-	// ctx.model is non-null here — executeBtw returns early on !model before calling.
-	const model = ctx.model!;
 	const history = getSessionHistory(ctx);
-	const { messages, entries } = readSnapshot(ctx);
-	const systemPrompt = buildSystemPrompt();
+	const snapshot = readContextSnapshot(ctx.sessionManager);
+	const built = assembleRequest(model, snapshot, history, userMessage, keepBudget);
+	const limit = requestTokenLimit(model);
+	if (history.length === 0 || limit === undefined || built.estimate <= limit) return built;
+	// Prior /btw turns are optional: drop them rather than send a request that cannot fit.
+	return { ...assembleRequest(model, snapshot, [], userMessage, keepBudget), droppedTurns: history.length };
+}
+
+function assembleRequest(
+	model: Model<Api>,
+	{ messages, entries }: { messages: Message[]; entries: SessionEntry[] },
+	history: BtwTurn[],
+	userMessage: UserMessage,
+	keepBudget: number | undefined,
+): BtwBuiltContext {
+	const systemPrompt = BTW_SYSTEM_PROMPT;
 	const fitInput = { entries, messages, model, systemPrompt, question: userMessage };
 
 	let capped: CappedHistory;
@@ -265,108 +278,106 @@ export function buildBtwMessages(
 		...capped.admitted.flatMap((t) => [t.userMessage, t.assistantMessage]),
 		userMessage,
 	];
+	const requestMessages = stripToolDeclarations(assembled);
 	return {
-		messages: assembled,
+		messages: requestMessages,
 		systemPrompt,
 		droppedTurns: capped.droppedTurns,
 		branchWasTrimmed: fit.branchWasTrimmed,
 		stubbed: fit.stubbed,
 		keepBudget: fit.keepBudget,
+		// The branch counts at its measured (usage-anchored) size; the rest at chars/4.
+		estimate: fit.branchTokens + estimateRequestTokens(systemPrompt, requestMessages.slice(fit.messages.length)),
 	};
-}
-
-function buildSystemPrompt(): string {
-	return BTW_SYSTEM_PROMPT + getCrossSessionHint();
 }
 
 export async function executeBtw(
 	question: string,
 	ctx: ExtensionContext,
+	model: Model<Api>,
 	controller: AbortController,
+	retry?: RetryPolicy, // transient provider errors only; the main agent's `retry` settings
 ): Promise<BtwExecResult> {
-	const model = ctx.model;
-	if (!model) {
-		return { kind: "error", error: MSG_NO_MODEL };
-	}
+	if (controller.signal.aborted) return ABORTED;
 	const modelLabel = `${model.provider}:${model.id}`;
-
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (!auth.ok) {
-		return { kind: "error", error: errMisconfigured(modelLabel, auth.error) };
-	}
-	// OAuth-backed providers resolve `{ ok: true }` with no literal apiKey — their
-	// credentials are applied inside Pi's runtime facade. A missing key is only
-	// fatal on legacy hosts without that facade, where the global completion
-	// fallback needs the key passed explicitly.
-	const runtimeCompleteSimple = getRuntimeCompleteSimple(ctx.modelRegistry);
-	if (!auth.apiKey && !runtimeCompleteSimple) {
-		return { kind: "error", error: errNoApiKey(modelLabel) };
-	}
-
-	const userMessage: UserMessage = {
-		role: "user",
-		content: [{ type: "text", text: question }],
-		timestamp: Date.now(),
-	};
-	// `let` because the overflow retry reassigns `built` with a halved budget;
-	// buildBtwMessages returns BtwBuiltContext { messages, systemPrompt,
-	// droppedTurns, branchWasTrimmed, stubbed, keepBudget }.
-	let built = buildBtwMessages(ctx, userMessage);
+	const limit = requestTokenLimit(model);
+	const usage: BtwUsage = { tokens: 0, cost: 0 };
+	// Settles the call on Escape/shutdown even when provider auth or the stream ignores the signal.
+	const aborted = new Promise<undefined>((resolve) =>
+		controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }),
+	);
 
 	try {
-		// Prefer Pi's auth-aware runtime facade (resolved once above, before the
-		// missing-key guard). Unlike the global compatibility function, it runs
-		// request preparation and applies credential-derived fields — OAuth
-		// tokens, GitHub Copilot's OAuth-specific baseUrl. Do not pass the
-		// preflight key/headers to that path: explicit overrides would bypass
-		// that resolution.
-		const completeSimple = runtimeCompleteSimple ?? (await loadCompleteSimple());
-		const requestOptions = runtimeCompleteSimple
-			? { signal: controller.signal } // own AbortController, NOT ctx.signal (Decision 8)
-			: { apiKey: auth.apiKey, headers: auth.headers, signal: controller.signal };
-		const overflowFn = await loadIsContextOverflow();
-		let retried = false;
-		const callCompleteSimple = async (
-			built: BtwBuiltContext,
-		): Promise<{ kind: "aborted"; stopReason: StopReason } | { kind: "completed"; response: AssistantMessage }> => {
-			const response = await completeSimple(
-				model,
-				{ systemPrompt: built.systemPrompt, messages: built.messages, tools: [] },
-				requestOptions,
-			);
-			if (response.stopReason === "aborted") {
-				return { kind: "aborted", stopReason: response.stopReason };
-			}
-			return { kind: "completed", response };
+		const userMessage: UserMessage = {
+			role: "user",
+			content: [{ type: "text", text: question }],
+			timestamp: Date.now(),
 		};
-		let outcome = await callCompleteSimple(built);
-		if (outcome.kind === "aborted") return outcome;
-		let response = outcome.response;
-		// Overflow gate — exactly one retry. On the first response the host flags
-		// as context overflow (any stopReason), rebuild the branch context with a
-		// halved keepBudget and re-call once. A flag bounds it to one retry; the
-		// recall's throw and the loader's rethrow both land in the surrounding
-		// catch. /btw's fresh side call retries all three overflow stopReasons
-		// (error/stop/length), a deliberate divergence from the host's
-		// stopReason-based willRetry.
-		if (overflowFn && !retried && overflowFn(response, model.contextWindow)) {
-			retried = true;
-			built = buildBtwMessages(ctx, userMessage, Math.floor(built.keepBudget / 2));
-			outcome = await callCompleteSimple(built);
-			if (outcome.kind === "aborted") return outcome;
-			response = outcome.response;
+		let built = buildBtwMessages(ctx, model, userMessage);
+		if (limit !== undefined && built.estimate > limit) {
+			return { kind: "error", error: errTooLarge(modelLabel, built.estimate, limit) };
 		}
-		if (response.stopReason === "error") {
-			return {
-				kind: "error",
-				error: errCallFailed(response.errorMessage),
-				stopReason: response.stopReason,
+
+		// Auth resolves inside streamSimple, so a missing credential arrives as stopReason "error".
+		const callModel = async (built: BtwBuiltContext): Promise<AssistantMessage | undefined> => {
+			const attempt = async () => {
+				const response = await ctx.modelRegistry
+					.streamSimple(
+						model,
+						{ systemPrompt: built.systemPrompt, messages: built.messages, tools: [] },
+						{ signal: controller.signal },
+					)
+					.result();
+				usage.tokens += response.usage.totalTokens;
+				usage.cost += response.usage.cost.total;
+				return response;
 			};
+			const response = await Promise.race([retryAssistantCall(attempt, retry, controller.signal), aborted]);
+			return !response || controller.signal.aborted ? undefined : response;
+		};
+		let response = await callModel(built);
+		if (!response) return ABORTED;
+		// Overflow gate — at most one retry, with a halved branch budget, and only when
+		// the rebuilt request is smaller: the same oversized request is never sent twice.
+		if (isContextOverflow(response, model.contextWindow)) {
+			const retry = buildBtwMessages(ctx, model, userMessage, Math.floor(built.keepBudget / 2));
+			if (retry.estimate < built.estimate) {
+				built = retry;
+				response = await callModel(built);
+				if (!response) return ABORTED;
+			}
+		}
+
+		const stopReason = response.stopReason;
+		switch (stopReason) {
+			case "stop":
+			case "length":
+				// A silent overflow that the one retry did not fix is not an answer.
+				if (isContextOverflow(response, model.contextWindow)) {
+					return { kind: "error", error: errOverflow(modelLabel), stopReason, usage };
+				}
+				break;
+			case "aborted":
+				// The user cancel returns earlier (callModel); here the provider aborted on its own.
+				return controller.signal.aborted
+					? ABORTED
+					: { kind: "error", error: errUnexpectedStop(stopReason), stopReason, usage };
+			case "toolUse":
+				return { kind: "error", error: ERR_TOOL_USE, stopReason, usage };
+			case "error":
+				return { kind: "error", error: errCallFailed(modelLabel, response.errorMessage), stopReason, usage };
+			case "pending":
+			case "deferred":
+				return { kind: "error", error: errUnexpectedStop(stopReason), stopReason, usage };
+			default: {
+				const unhandled: never = stopReason;
+				return { kind: "error", error: errUnexpectedStop(unhandled), usage };
+			}
 		}
 
 		const answerText = assistantMessageText(response).trim();
 		if (!answerText) {
-			return { kind: "error", error: ERR_EMPTY_RESPONSE, stopReason: response.stopReason };
+			return { kind: "error", error: ERR_EMPTY_RESPONSE, stopReason, usage };
 		}
 
 		return {
@@ -374,64 +385,41 @@ export async function executeBtw(
 			answer: answerText,
 			userMessage,
 			assistantMessage: response,
-			stopReason: response.stopReason,
+			stopReason,
 			trimmed: built.droppedTurns > 0 || built.branchWasTrimmed || built.stubbed,
+			usage,
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		if (controller.signal.aborted) {
-			return { kind: "aborted", stopReason: "aborted" as const };
-		}
-		return { kind: "error", error: errCallThrew(message) };
+		if (controller.signal.aborted) return ABORTED;
+		return { kind: "error", error: errCallThrew(message), usage };
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Registrars — 3 hooks total: command + message_end snapshot + compact/tree invalidate
+// Command registration
 // ---------------------------------------------------------------------------
-
-export function registerMessageEndSnapshot(pi: ExtensionAPI): void {
-	pi.on("message_end", async (event, ctx) => {
-		const msg = event.message;
-		if (msg.role !== "assistant") return;
-		if ((msg as AssistantMessage).stopReason === "toolUse") return;
-		setSnapshot(ctx, readContextSnapshot(ctx.sessionManager));
-	});
-}
-
-export function registerInvalidationHooks(pi: ExtensionAPI): void {
-	pi.on("session_compact", async (_e, ctx) => safeInvalidateSnapshot(ctx));
-	pi.on("session_tree", async (_e, ctx) => safeInvalidateSnapshot(ctx));
-}
-
-// Auto-compaction races session disposal: pi-core invalidates the extension
-// runner while still emitting session_compact, so `ctx` may be a dead proxy
-// whose getters throw the stale error. The compacting session is being
-// discarded — there is no snapshot worth invalidating — so swallow only the
-// stale error. Any other error is a real bug and must propagate.
-function safeInvalidateSnapshot(ctx: ExtensionContext): void {
-	try {
-		invalidateSnapshot(ctx);
-	} catch (e) {
-		if (!isStaleCtxError(e)) throw e;
-	}
-}
-
-// pi-core's ExtensionRunner throws this exact phrase from an invalidated ctx
-// proxy after session replacement/reload. Match the stable substring.
-function isStaleCtxError(e: unknown): boolean {
-	return /stale after session replacement/.test(String(e));
-}
 
 export function registerBtwCommand(pi: ExtensionAPI): void {
+	const activeCalls = new Set<AbortController>();
+	pi.on("session_shutdown", () => {
+		for (const controller of activeCalls) controller.abort();
+		activeCalls.clear();
+	});
 	pi.registerCommand(BTW_COMMAND_NAME, {
 		description: "Ask a side question without polluting the main conversation",
-		handler: (args: string, ctx: ExtensionCommandContext) => handleBtwCommand(pi, args, ctx),
+		handler: (args: string, ctx: ExtensionCommandContext) =>
+			handleBtwCommand(args, ctx, activeCalls, SettingsManager.inMemory(pi.getSettings()).getRetrySettings()),
 	});
 }
 
-async function handleBtwCommand(_pi: ExtensionAPI, args: string, ctx: ExtensionCommandContext): Promise<void> {
-	if (!ctx.hasUI) {
+async function handleBtwCommand(
+	args: string,
+	ctx: ExtensionCommandContext,
+	activeCalls: Set<AbortController>,
+	retry: RetryPolicy,
+): Promise<void> {
+	if (ctx.mode !== "tui") {
 		ctx.ui.notify(MSG_REQUIRES_INTERACTIVE, "error");
 		return;
 	}
@@ -440,45 +428,58 @@ async function handleBtwCommand(_pi: ExtensionAPI, args: string, ctx: ExtensionC
 		ctx.ui.notify(MSG_USAGE, "warning");
 		return;
 	}
-	if (!ctx.model) {
+	const model = ctx.model;
+	if (!model) {
 		ctx.ui.notify(MSG_NO_MODEL, "error");
 		return;
 	}
 
 	const controller = new AbortController();
-	const historySnapshot = [...getSessionHistory(ctx)];
+	activeCalls.add(controller);
+	try {
+		const historySnapshot = [...getSessionHistory(ctx)];
+		const { overlayPromise, controllerReady } = showBtwOverlay({
+			ctx,
+			question,
+			history: historySnapshot,
+			controller,
+			onClearHistory: () => clearSessionHistory(ctx),
+		});
 
-	const { overlayPromise, controllerReady } = showBtwOverlay({
-		ctx,
-		question,
-		history: historySnapshot,
-		controller,
-		onClearHistory: () => clearSessionHistory(ctx),
-	});
+		const overlayCtl = await controllerReady;
+		if (controller.signal.aborted) return;
+		const result = await executeBtw(question, ctx, model, controller, retry);
+		if (controller.signal.aborted) return;
 
-	const overlayCtl = await controllerReady;
-	const result = await executeBtw(question, ctx, controller);
+		switch (result.kind) {
+			case "success": {
+				overlayCtl.setAnswer(result.answer);
+				overlayCtl.setUsage(result.usage);
+				if (result.trimmed) overlayCtl.setTrimmed();
+				if (result.stopReason === "length") {
+					overlayCtl.setIncomplete();
+					break;
+				}
+				pushSessionTurn(ctx, {
+					userMessage: result.userMessage,
+					assistantMessage: result.assistantMessage,
+				});
+				break;
+			}
+			case "aborted": {
+				controller.abort();
+				break;
+			}
+			case "error": {
+				overlayCtl.setError(result.error);
+				if (result.usage) overlayCtl.setUsage(result.usage);
+				break;
+			}
+		}
 
-	switch (result.kind) {
-		case "success": {
-			overlayCtl.setAnswer(result.answer);
-			if (result.trimmed) overlayCtl.setTrimmed(); // success-only: TS narrows result here
-			pushSessionTurn(ctx, {
-				userMessage: result.userMessage,
-				assistantMessage: result.assistantMessage,
-			});
-			// No disk persistence — process-scoped only (Decision 4)
-			break;
-		}
-		case "aborted": {
-			// User Esc'd — overlay already dismissed via done(); no further action
-			break;
-		}
-		case "error": {
-			overlayCtl.setError(result.error);
-			break;
-		}
+		await overlayPromise;
+	} finally {
+		controller.abort();
+		activeCalls.delete(controller);
 	}
-
-	await overlayPromise;
 }

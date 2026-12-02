@@ -11,11 +11,23 @@ lighter-weight side model.
 
 | Part | Value |
 | --- | --- |
-| Model | `ctx.model`, with credentials from `ctx.modelRegistry.getApiKeyAndHeaders(model)` |
-| System prompt | the bundled `prompts/btw-system.txt`, plus the cross-session hint appendix |
+| Model | `ctx.model`, read once when the command starts; credentials resolve inside `ctx.modelRegistry.streamSimple` |
+| System prompt | the bundled `prompts/btw-system.txt`, unchanged |
 | Messages | `[...main-agent context clone, ...this-session /btw turns, your question]` |
 | Tools | `[]` — none, always |
 | Abort signal | a fresh `AbortController` owned by `/btw`, never `ctx.signal` |
+
+Request-time context hooks of other extensions (`context` events) are not applied
+to `/btw`: it sends the session context as Pi stores it.
+
+## The request budget
+
+Before anything is sent, `/btw` estimates the complete request (system prompt,
+system sections, branch, history, and question) against the captured model's
+`contextWindow - maxTokens`. Prior `/btw` turns are dropped first; when the
+request still does not fit, the panel shows `/btw request (~N tokens) is too large
+for …; nothing was sent.` After a provider overflow, `/btw` retries once with a
+halved branch budget, and only when that request is smaller than the first.
 
 ## The context clone
 
@@ -25,56 +37,33 @@ same context Pi sends the main model: after a compaction, the compaction summary
 plus the kept and newer messages, not the full history the summary replaced. On
 Pi 1.0 and later it also reflects context edits.
 
-- The `message_end` hook takes the snapshot: it reads the branch
-  (`ctx.sessionManager.getBranch()`, the session view every supported Pi gives
-  extensions) and serializes it with Pi's own `buildSessionContext`, then
-  `convertToLlm`. Pi's `buildContextEntries` gives the matching entries that
-  budgeting measures.
-- It snapshots **only** on `role === "assistant"` messages, and **only** when
-  `stopReason !== "toolUse"` — so mid-tool-call states never become the context.
-- Snapshots are cached per session, keyed by `ctx.sessionManager.getSessionFile()`,
-  falling back to `memory:<sessionId>` when there is no session file.
-- Cold start: if no `message_end` has fired yet, `/btw` reads the context live
-  instead of using a cache.
-
-### Invalidation
-
-The cached snapshot is deleted on both `session_compact` and `session_tree`, so a
-`/btw` issued after compaction or a branch switch never answers off a stale view
-of the conversation.
-
-Auto-compaction races session disposal in pi-core: `session_compact` can fire
-with an already-invalidated `ctx` proxy. `/btw` swallows only that specific stale
-error (`stale after session replacement`) — the session being compacted has no
-snapshot worth invalidating. Every other error propagates, because it is a bug.
+- Each request build reads the current branch with
+  `ctx.sessionManager.getBranch()`, serializes it with Pi's `buildSessionContext`
+  and `convertToLlm`, and removes the main agent's tool declarations. Pi's
+  `buildContextEntries` gives the matching entries that budgeting measures.
+- Context is not cached: every `/btw` call reads it fresh, so compaction, branch
+  switches, and the newest answer are always included.
+- The branch can end in a tool-call state when you ask while the main agent works;
+  the system prompt tells the side call not to continue it, and the call has no tools.
 
 ## The `/btw` history
 
-After a successful answer, the turn is appended to this session's `/btw` history,
-and every later `/btw` call in the same session replays that history between the
-branch clone and your new question. Follow-ups therefore work: the side thread
-has its own memory.
+After a complete answer (`stopReason: "stop"`), the turn is appended to this
+session's `/btw` history, and every later `/btw` call in the same session replays
+that history between the branch clone and your new question. Follow-ups therefore
+work: the side thread has its own memory. An answer cut off by the output limit
+(`length`) is shown marked incomplete and not stored; a tool call (`toolUse`) is
+rejected and not stored.
 
-History stores the **actual** `UserMessage` and `AssistantMessage` object
-references returned by the call — nothing is reconstructed or re-serialised.
-Concatenated in a fixed order, this keeps the prompt prefix byte-identical
-across calls, so provider-side prompt caching keeps hitting.
+History keeps the newest turns within `BTW_HISTORY_TOKEN_BUDGET`, and the stored
+assistant message holds its text blocks only (thinking is dropped). At most
+`BTW_MAX_SESSION_HISTORIES` session histories stay in memory; the least recently
+asked session is dropped first. Stored turns are stable objects, so the prompt
+prefix stays byte-identical across calls and provider-side prompt caching keeps
+hitting.
 
 Press `x` in the overlay to clear this session's history. It is also dropped when
 the Pi process exits.
-
-## The cross-session hint
-
-The system prompt gets an appendix listing the last **10** `/btw` *question
-strings* from **all** sessions in the current Pi process, oldest first, under the
-heading `## Recent /btw questions across sessions (oldest first)`. Each is
-whitespace-collapsed and truncated to 200 characters.
-
-- Only your question text crosses sessions — never answers, never branch content.
-- The system prompt tells the model to treat it as a pattern hint, useful only
-  when the side question is itself about recent topics or trends.
-- Clearing a session's history with `x` removes its contributions to the hint.
-- It lives on the same process-scoped state, so it is gone when Pi exits.
 
 ## The system prompt
 
@@ -92,7 +81,7 @@ whitespace-collapsed and truncated to 200 characters.
 
 - **No transcript entry.** The answer is rendered through `ctx.ui.custom` as an
   overlay component. It is never emitted as an agent message.
-- **No disk writes.** History and snapshots live on `globalThis[Symbol.for("rpiv-btw")]`.
+- **No disk writes.** Usage is shown in the panel footer only. Only the side-question history lives in memory, on `globalThis[Symbol.for("rpiv-btw")]`.
   The package's only filesystem access is one read of its own bundled prompt file
   at module init.
 - **No tool use.** The call runs with `tools: []`, and the main agent's tool

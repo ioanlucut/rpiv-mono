@@ -34,7 +34,7 @@
     "btw-budget.ts",
     "btw-messages.ts",
     "btw-ui.ts",
-    "pi-compat.ts",
+    "terminal.ts",
     "prompts/",
     "docs/",
     "!docs/*.png",

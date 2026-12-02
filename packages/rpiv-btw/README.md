@@ -1,4 +1,4 @@
-# @juicesharp/rpiv-btw
+# rpiv-btw
 
 [![npm version](https://img.shields.io/npm/v/@juicesharp/rpiv-btw.svg)](https://www.npmjs.com/package/@juicesharp/rpiv-btw)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -15,7 +15,19 @@ primary model answers in a panel at the bottom of the terminal, using a read-onl
 clone of the current conversation as context. The answer never enters the
 transcript and never touches disk.
 
-## Install
+## About this fork
+
+This is [`ioanlucut/rpiv-mono`](https://github.com/ioanlucut/rpiv-mono), a fork of
+[`juicesharp/rpiv-mono`](https://github.com/juicesharp/rpiv-mono). It changes
+`rpiv-btw` only: retry of transient provider errors, request budgets, usage display,
+caller cancellation, and terminal-control stripping. It drops the cross-session
+question history. Load it from a local clone:
+
+```json
+{ "packages": ["/path/to/rpiv-mono/packages/rpiv-btw"] }
+```
+
+## Install (upstream)
 
 ```sh
 pi install npm:@juicesharp/rpiv-btw
@@ -42,7 +54,7 @@ pick, but Pi needs an active model with working credentials (`/login`).
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Scroll the panel whenever content overflows — the hint appears once the answer arrives |
+| `↑` / `↓` | Scroll toward older / newer content whenever it overflows — the hint appears once the answer arrives |
 | `x` | Clear this session's `/btw` history — hint shown only when you have prior entries |
 | `Esc` | Dismiss the panel, cancelling the call if it is still running |
 
@@ -52,8 +64,11 @@ pick, but Pi needs an active model with working credentials (`/login`).
   emitted as an agent message, never written to the transcript, never written to disk.
 - **The side question already knows your work** — it is handed a read-only clone
   of the main agent's current context, so you do not re-explain context.
-- **Follow-ups have their own thread** — every `/btw` turn in a session is replayed
-  into the next one, so the side conversation remembers itself.
+- **Follow-ups have their own thread** — recent `/btw` turns of this session (within
+  a token budget, answer text only) are replayed into the next one, so the side
+  conversation remembers itself. Other sessions never see them.
+- **Usage in the footer** — tokens and cost of the side call (retry included) show
+  in the panel footer; they are not added to the session totals or written anywhere.
 - **`Esc` cancels only the side question** — cancelling it never interrupts what
   the main session is doing.
 - **Survives `/new`, `/fork`, `/resume`, `/reload`** — history is held in the
@@ -65,13 +80,11 @@ pick, but Pi needs an active model with working credentials (`/login`).
 
 ## Reference
 
-- [Context model](https://github.com/juicesharp/rpiv-mono/blob/main/packages/rpiv-btw/docs/context-model.md) — exactly what each `/btw` call
-  sends to the model: the context snapshot and its invalidation rules, session
-  history threading, the cross-session question hint, and the no-pollution
-  guarantees.
-- [Architecture](https://github.com/juicesharp/rpiv-mono/blob/main/packages/rpiv-btw/docs/architecture.md) — modules, registered command and
-  hooks, overlay layout and key handling, process-scoped state, Pi host-version
-  tolerance, and the full error-message list.
+- [Context model](docs/context-model.md): what each local `/btw` call sends to the
+  model: the fresh context read, history threading, the request budget, and the
+  no-pollution guarantees.
+- [Architecture](docs/architecture.md): inherited upstream reference, with notes on
+  the local Pi host API.
 
 ## Requirements
 
@@ -85,7 +98,9 @@ pick, but Pi needs an active model with working credentials (`/login`).
 | --- | --- | --- |
 | `/btw requires interactive mode` | Running under `pi --print …` or RPC | Run Pi interactively |
 | `/btw requires an active model` | No primary model configured | Set one with `/login`, or edit Pi's own `~/.pi/agent/models.json` |
-| `/btw model (…) has no API key available.` | Credentials for the active model do not resolve | Re-authenticate that provider |
+| `/btw call to <provider>:<model> failed: …` naming credentials or configuration | Credentials for the active model do not resolve | Re-authenticate that provider (`/login`) |
+| `/btw request (~N tokens) is too large for …; nothing was sent.` | The conversation context alone exceeds the model window | Compact the conversation, or switch to a larger-context model |
+| `answer incomplete: output limit reached` | The model hit its output limit | Ask a narrower question; incomplete answers are not kept in history |
 | `Usage: /btw <question>` | `/btw` ran with no argument | Put the question on the same line |
 | Pressing `X` does nothing | Only lowercase `x` is bound to clear history | Press `x` |
 | History gone after restarting Pi | By design — state is process-scoped, never written to disk | Nothing to fix; your main session is unaffected |

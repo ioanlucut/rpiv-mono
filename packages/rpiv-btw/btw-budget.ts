@@ -12,12 +12,9 @@
 import type { Api, Message, Model, UserMessage } from "@earendil-works/pi-ai";
 import {
 	calculateContextTokens,
-	convertToLlm,
 	estimateTokens,
-	findCutPoint,
 	getLastAssistantUsage,
 	type SessionEntry,
-	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import type { BtwTurn } from "./btw.ts";
 
@@ -88,18 +85,12 @@ export function capHistory(history: BtwTurn[], budget = BTW_HISTORY_TOKEN_BUDGET
 
 // ---------------------------------------------------------------------------
 // Branch-fit engine — pure; no ctx/globalThis access.
-// Value-imports the six host primitives (no re-implementation). Deliberately does
-// NOT reuse the host's backward findTurnStartIndex for the forward turn-start scan
-// (the host scans backward for compaction's summarize-prefix model; /btw cannot
-// summarize, so it drops the prefix and keeps a suffix that opens on a turn-start).
 // ---------------------------------------------------------------------------
 
 export interface FitBranchInput {
-	/** The main agent's context entries from the snapshot (compaction summary + kept +
-	 *  newer; findCutPoint/getLastAssistantUsage contract). */
+	/** Compaction-aware entries used only to locate the usage anchor. */
 	entries: SessionEntry[];
-	/** Cached main-agent context messages (`branchToContextMessages`) — the same context
-	 *  the usage anchor measured. Returned by reference on the fast path (byte-identical prefix). */
+	/** Final projected messages, returned by reference on the fast path. */
 	messages: Message[];
 	model: Model<Api>;
 	systemPrompt: string;
@@ -107,7 +98,7 @@ export interface FitBranchInput {
 	/** capHistory estimate over admitted /btw turns (subtracted from the window). */
 	admittedEstimate: number;
 	/** Retry override: when set, skip the window formula and trim/stub to this
-	 *  many branch tokens directly; the cached snapshot is NOT re-read. */
+	 *  many branch tokens directly. */
 	keepBudget?: number;
 }
 
@@ -119,6 +110,9 @@ export interface FitBranchResult {
 	 *  override on the retry path. Populated on BOTH paths so buildBtwMessages surfaces
 	 *  it for the overflow-retry caller's Math.floor(built.keepBudget / 2). */
 	keepBudget: number;
+	/** Measured size of the returned `messages`: usage-anchored when they are the
+	 *  untouched input, chars/4 when trimmed or stubbed (the anchor no longer describes them). */
+	branchTokens: number;
 }
 
 // Stub/truncation literals (research-grounded). BTW_STUB_TEXT is exported for the
@@ -126,21 +120,20 @@ export interface FitBranchResult {
 export const BTW_STUB_TEXT = "[tool result elided by /btw to fit the context window]";
 const BTW_TRUNCATE_MARKER_FMT = (truncatedChars: number): string => `[... ${truncatedChars} characters truncated]`;
 
-// Turn-start discriminator (message-level, NOT the host's entry-level isTurnStartEntry
-// which excludes compaction). branchSummary/compactionSummary are included so a head
-// compaction/branch summary can open the kept suffix after a cut (hybrid filter).
-const TURN_START_ROLES: ReadonlySet<string> = new Set([
-	"user",
-	"bashExecution",
-	"custom",
-	"branchSummary",
-	"compactionSummary",
-]);
-
 /** chars/4 heuristic mirror of estimateTokens for the system-prompt STRING (estimateTokens
  *  takes a message, not a raw string). Math.ceil matches the host's conservative direction. */
 function estimateTextTokens(text: string): number {
 	return Math.ceil(text.length / 4);
+}
+
+/** Estimated tokens of the complete request: system prompt plus every message, system sections included. */
+export function estimateRequestTokens(systemPrompt: string, messages: Message[]): number {
+	return estimateTextTokens(systemPrompt) + estimateMessagesTokens(messages);
+}
+
+/** Largest request the model accepts while leaving room for its output; `undefined` when the window is unknown. */
+export function requestTokenLimit(model: Model<Api>): number | undefined {
+	return model.contextWindow > 0 ? model.contextWindow - model.maxTokens : undefined;
 }
 
 /** Skip guard: the window is usable only when the reserve fits. */
@@ -155,76 +148,44 @@ function estimateMessagesTokens(messages: Message[]): number {
 	return sum;
 }
 
-/** Branch-usage estimate. Anchor = getLastAssistantUsage → calculateContextTokens
- *  (safe overcount: includes the main agent's system/tools that /btw omits) PLUS
- *  estimateTokens over every context message from entries AFTER the anchor — turns the
- *  provider has not metered (the user's latest turn, tool traffic behind an
- *  aborted/error assistant) still occupy the window and must count toward it.
- *  No anchor → sum(estimateTokens) × BTW_NO_ANCHOR_SAFETY_FACTOR (host applies no factor;
- *  btw-budget applies 1.2 itself). */
-function estimateBranchTokens(entries: SessionEntry[]): number {
+/** max(chars/4, usage anchor + tail); `undefined` when the branch has no usage anchor. */
+function anchoredBranchTokens(entries: SessionEntry[], messages: Message[]): number | undefined {
 	const usage = getLastAssistantUsage(entries);
-	if (usage) {
-		// Locate the anchor entry by Usage-object identity: getLastAssistantUsage returns
-		// the stored reference, so identity finds the anchor without re-implementing the
-		// host's validity predicate (skip aborted/error/all-zero). Walk newest-first,
-		// summing estimates until the anchor — those are exactly the post-anchor entries.
-		let tail = 0;
-		let anchorFound = false;
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const e = entries[i];
-			if (e.type === "message" && e.message.role === "assistant" && e.message.usage === usage) {
-				anchorFound = true;
-				break;
-			}
-			for (const m of sessionEntryToContextMessages(e)) tail += estimateTokens(m);
+	if (!usage) return undefined;
+	let tail = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role === "assistant" && message.usage === usage) {
+			return Math.max(estimateMessagesTokens(messages), calculateContextTokens(usage) + tail);
 		}
-		// Identity miss (a host returning a derived Usage object) would have made `tail`
-		// span the whole branch and double-count the anchored prefix — drop it instead.
-		return calculateContextTokens(usage) + (anchorFound ? tail : 0);
+		tail += estimateTokens(message);
 	}
-	// No-anchor fallback: sum estimateTokens over every context-visible AgentMessage the
-	// entries produce (estimateTokens accepts AgentMessage, so no cast is needed), × 1.2.
-	let sum = 0;
-	for (const e of entries) {
-		for (const m of sessionEntryToContextMessages(e)) sum += estimateTokens(m);
-	}
-	return Math.ceil(sum * BTW_NO_ANCHOR_SAFETY_FACTOR);
+	return undefined;
 }
 
-/** Turn-start test on a raw entry, via the exported message conversion (message-level
- *  discriminator — includes compaction/branch summaries). */
-function isTurnStartEntry(entry: SessionEntry): boolean {
-	return sessionEntryToContextMessages(entry).some((m) => TURN_START_ROLES.has(m.role));
+function estimateBranchTokens(entries: SessionEntry[], messages: Message[]): number {
+	return (
+		anchoredBranchTokens(entries, messages) ??
+		Math.ceil(estimateMessagesTokens(messages) * BTW_NO_ANCHOR_SAFETY_FACTOR)
+	);
 }
 
-/** Forward scan from `fromIndex` to the first turn-start entry at or after it. Returns
- *  the index, or -1 if none exists (caller falls back to stubbing). Scanning forward
- *  past a mid-turn assistant also skips its trailing toolResults → atomicity:
- *  no toolCall without its toolResult and vice versa. */
-function forwardScanToTurnStart(entries: SessionEntry[], fromIndex: number): number {
-	for (let i = fromIndex; i < entries.length; i++) {
-		if (isTurnStartEntry(entries[i])) return i;
+/** Measured branch size for the final request gate: anchored, else chars/4 (no safety factor). */
+function measuredBranchTokens(entries: SessionEntry[], messages: Message[]): number {
+	return anchoredBranchTokens(entries, messages) ?? estimateMessagesTokens(messages);
+}
+
+function trimBranch(messages: Message[], keepRecentTokens: number): Message[] | null {
+	let tokens = 0;
+	let cutIndex = messages.length;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		tokens += estimateTokens(messages[i]);
+		if (tokens > keepRecentTokens) break;
+		cutIndex = i;
 	}
-	return -1;
-}
-
-/** Trim: findCutPoint over RAW entries (its contract), then a FORWARD scan to a
- *  turn-start (NOT the host's backward findTurnStartIndex), then unfiltered conversion so
- *  a head compaction/branch summary survives (hybrid filter). Returns {messages:null} when
- *  no valid cut (firstKeptEntryIndex<=0) or no turn-start exists — caller stubs the full cache. */
-function trimBranch(entries: SessionEntry[], keepRecentTokens: number): { messages: Message[] | null } {
-	const cut = findCutPoint(entries, 0, entries.length, keepRecentTokens);
-	if (cut.firstKeptEntryIndex <= 0) return { messages: null }; // no valid cut → stub the cache
-	const startIdx = forwardScanToTurnStart(entries, cut.firstKeptEntryIndex);
-	if (startIdx < 0) return { messages: null }; // no turn-start in the kept suffix → stub the cache
-	const keptEntries = entries.slice(startIdx);
-	// After a cut, convert entry by entry (UNFILTERED sessionEntryToContextMessages) so a
-	// head compaction/branch summary survives, matching the main agent's post-compact
-	// context. Pi >= 1.0 context edits are not re-applied to the kept suffix; what is sent
-	// is exactly what is estimated, so the budget still holds.
-	const trimmed = convertToLlm(keptEntries.flatMap((e) => sessionEntryToContextMessages(e)));
-	return { messages: trimmed };
+	if (cutIndex <= 0) return null;
+	const startIndex = messages.findIndex((m, i) => i >= cutIndex && m.role === "user");
+	return startIndex < 0 ? null : messages.slice(startIndex);
 }
 
 /** Phase 1 of {@link stubToFit}: oldest-first toolResult stubbing. Operates in-place
@@ -342,7 +303,7 @@ function truncateToFit(result: Message[], budget: number): boolean {
 
 /** Oversized-turn stubbing + terminal truncation. Operates on a SHALLOW copy
  *  (`messages.slice()`) — the copy lives HERE, in one place, and guards both phases —
- *  and replaces slots via object spread so the cached snapshot's array AND its message
+ *  and replaces slots via object spread so the input array AND its message
  *  objects are never mutated. Phase 1 ({@link stubToolResultsToFit}) stubs toolResults
  *  oldest-first; phase 2 ({@link truncateToFit}) truncates the largest text block toward
  *  the token gap. Signature and return shape are unchanged. */
@@ -353,7 +314,7 @@ function stubToFit(messages: Message[], budget: number): { messages: Message[]; 
 	return { messages: result, stubbed: stubbedTool || stubbedTruncated };
 }
 
-/** Orchestrating pure branch-fit. Fast path returns the cached `messages` by reference
+/** Orchestrating pure branch-fit. Fast path returns the projected `messages` by reference
  *  (byte-identical prefix). Otherwise forward-scan trim, then stub/truncate. `keepBudget`
  *  is populated on every path. */
 export function fitBranch(input: FitBranchInput): FitBranchResult {
@@ -363,47 +324,54 @@ export function fitBranch(input: FitBranchInput): FitBranchResult {
 	let branchKeepBudget: number;
 	if (input.keepBudget !== undefined) {
 		// Retry path: skip the window formula AND the skip guard; trim/stub
-		// directly to this many branch tokens. The cached snapshot is not re-read.
+		// directly to this many branch tokens.
 		branchKeepBudget = input.keepBudget;
 	} else {
 		const available = model.contextWindow - model.maxTokens - BTW_CONTEXT_RESERVE;
 		const windowBudget = available - estimateTextTokens(systemPrompt) - estimateTokens(question) - admittedEstimate;
 		if (!isBudgetable(model)) {
-			// Skip guard: window unusable → fast-path the cached messages, no trim.
+			// Skip guard: window unusable → fast-path the projected messages, no trim.
 			// keepBudget is still populated (the window-derived value, possibly negative on an
 			// unusable window) so the caller's read never sees undefined — see Notes / Deferred.
-			return { messages, branchWasTrimmed: false, stubbed: false, keepBudget: windowBudget };
+			return {
+				messages,
+				branchWasTrimmed: false,
+				stubbed: false,
+				keepBudget: windowBudget,
+				branchTokens: measuredBranchTokens(entries, messages),
+			};
 		}
 		branchKeepBudget = windowBudget;
 	}
 
-	// --- Fast path: branch fits → return cached messages by reference (byte-identical prefix) ---
-	const branchUsage = estimateBranchTokens(entries);
+	// --- Fast path: branch fits → return projected messages by reference (byte-identical prefix) ---
+	const branchUsage = estimateBranchTokens(entries, messages);
 	if (branchUsage <= branchKeepBudget) {
-		return { messages, branchWasTrimmed: false, stubbed: false, keepBudget: branchKeepBudget };
+		return {
+			messages,
+			branchWasTrimmed: false,
+			stubbed: false,
+			keepBudget: branchKeepBudget,
+			branchTokens: measuredBranchTokens(entries, messages),
+		};
 	}
 
 	// --- Forward-scan trim ---
-	const trim = trimBranch(entries, branchKeepBudget);
-	if (trim.messages) {
-		// Trimmed suffix fits → done (trimmed only).
-		if (estimateMessagesTokens(trim.messages) <= branchKeepBudget) {
-			return { messages: trim.messages, branchWasTrimmed: true, stubbed: false, keepBudget: branchKeepBudget };
-		}
-		// Still over after trimming → stub the TRIMMED suffix (branchWasTrimmed stays true).
-		const stubbed = stubToFit(trim.messages, branchKeepBudget);
+	const trimmed = trimBranch(messages, branchKeepBudget);
+	if (trimmed) {
 		return {
-			messages: stubbed.messages,
+			messages: trimmed,
 			branchWasTrimmed: true,
-			stubbed: stubbed.stubbed,
+			stubbed: false,
 			keepBudget: branchKeepBudget,
+			branchTokens: estimateMessagesTokens(trimmed),
 		};
 	}
 
 	// --- No-cut-possible fallback: no valid cut or no turn-start → stub the full
-	//     cached messages (branchWasTrimmed FALSE — findCutPoint found nothing to cut).
-	//     When stubbing changed nothing (anchor-metered usage over budget but the raw
-	//     estimates already fit), return the ORIGINAL cached array — best effort, and
+	//     projected messages (branchWasTrimmed FALSE — no whole turn fits).
+	//     When stubbing changed nothing (anchor-metered usage over budget but the projected
+	//     estimates already fit), return the ORIGINAL input array — best effort, and
 	//     the reference-parity guarantee holds. ---
 	const stubbed = stubToFit(messages, branchKeepBudget);
 	return {
@@ -411,5 +379,8 @@ export function fitBranch(input: FitBranchInput): FitBranchResult {
 		branchWasTrimmed: false,
 		stubbed: stubbed.stubbed,
 		keepBudget: branchKeepBudget,
+		branchTokens: stubbed.stubbed
+			? estimateMessagesTokens(stubbed.messages)
+			: measuredBranchTokens(entries, messages),
 	};
 }
