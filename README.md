@@ -4,6 +4,20 @@
 [![codecov](https://codecov.io/gh/juicesharp/rpiv-mono/branch/main/graph/badge.svg?v=2)](https://codecov.io/gh/juicesharp/rpiv-mono)
 [![tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/juicesharp/rpiv-mono/badges/tests.json)](https://github.com/juicesharp/rpiv-mono/actions/workflows/ci.yml)
 
+> [!NOTE]
+> **This is a fork** of [juicesharp/rpiv-mono](https://github.com/juicesharp/rpiv-mono). Branch `btw_local_changes` changes one package, [`rpiv-btw`](packages/rpiv-btw/) (`/btw` side questions), in one commit on top of upstream:
+>
+> | Change | Why |
+> | --- | --- |
+> | Retry transient provider errors with Pi's own retry settings | a dropped connection no longer loses the answer |
+> | Budget the request to the model window; drop old `/btw` turns first | long sessions no longer fail with a context overflow |
+> | Show the side call's tokens and cost | the cost of a side question is visible |
+> | Cancel the side call from the caller's signal | `Esc` stops the request, not only the panel |
+> | Strip terminal control and bidi characters from shown text | model output cannot rewrite the terminal |
+> | Drop the cross-session question history | questions from one session never reach another |
+>
+> Load it from a clone: `{ "packages": ["/path/to/rpiv-mono/packages/rpiv-btw"] }`. Everything below is upstream's README.
+
 Fifteen packages in one npm workspace: the **rpiv-pi** pipeline, the [Pi Agent](https://github.com/badlogic/pi-mono) extensions it composes, and the internal packages holding them up. Twelve publish to npm; three never leave the repo. Kept together so orchestration and tool surfaces evolve and ship in lockstep.
 
 **Where to start:**
