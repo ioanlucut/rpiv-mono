@@ -5,7 +5,7 @@
 [![tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/juicesharp/rpiv-mono/badges/tests.json)](https://github.com/juicesharp/rpiv-mono/actions/workflows/ci.yml)
 
 > [!NOTE]
-> **This is a fork** of [juicesharp/rpiv-mono](https://github.com/juicesharp/rpiv-mono). Branch `btw_local_changes` changes one package, [`rpiv-btw`](packages/rpiv-btw/) (`/btw` side questions), in one commit on top of upstream:
+> **This is a fork** of [rpiv-mono](https://github.com/juicesharp/rpiv-mono/tree/7c669d0837cd08497dc34c53a7a17fdfa1a949ee). Branch `btw_local_changes` changes one package, [`rpiv-btw`](packages/rpiv-btw/) (`/btw` side questions), in one commit on top of upstream:
 >
 > | Change | Why |
 > | --- | --- |
